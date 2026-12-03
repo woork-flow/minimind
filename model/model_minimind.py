@@ -8,40 +8,83 @@ from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 #                                     MiniMind Config
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 class MiniMindConfig(PretrainedConfig):
+    """MiniMind 模型配置。
+
+    集中保存模型维度、Transformer 层数、注意力机制、位置编码和 MoE 等配置。
+    显式参数之外的配置通过 kwargs 传入；未提供的参数使用下方默认值。
+    """
     model_type = "minimind"
+
     def __init__(self, hidden_size=768, num_hidden_layers=8, use_moe=False, **kwargs):
         super().__init__(**kwargs)
+
+        # 隐藏状态维度：词嵌入、各 Transformer Block 的输入输出均使用该维度。
         self.hidden_size = hidden_size
+        # Transformer Block（MiniMindBlock）的堆叠层数。
         self.num_hidden_layers = num_hidden_layers
+        # 是否将每个 Block 中的普通前馈网络替换为混合专家（MoE）前馈网络。
         self.use_moe = use_moe
+
+        # Dropout 概率，用于词嵌入、注意力权重和注意力输出等位置。
         self.dropout = kwargs.get("dropout", 0.0)
+        # 词表大小，决定词嵌入矩阵的行数以及 lm_head 的输出维度，需与分词器一致。
         self.vocab_size = kwargs.get("vocab_size", 6400)
+        # 序列开始（Beginning of Sequence）特殊 token 的 ID。
         self.bos_token_id = kwargs.get("bos_token_id", 1)
+        # 序列结束（End of Sequence）特殊 token 的 ID，生成时可用于判断结束。
         self.eos_token_id = kwargs.get("eos_token_id", 2)
+
+        # 是否优先使用 PyTorch 的 scaled_dot_product_attention 加速注意力计算；
+        # 不满足其调用条件时，Attention 会回退到手动计算注意力分数的实现。
         self.flash_attn = kwargs.get("flash_attn", True)
+        # 查询（Q）注意力头的数量，同时也是注意力输出投影前的头数。
         self.num_attention_heads = kwargs.get("num_attention_heads", 8)
+        # 键（K）和值（V）注意力头的数量；少于 Q 头数时构成 GQA，
+        # 多个 Q 头共享同一组 K/V，以减少计算量和 KV Cache 占用。
         self.num_key_value_heads = kwargs.get("num_key_value_heads", 4)
+        # 每个注意力头的维度，默认为 hidden_size 整除 Q 头数，也可单独指定。
         self.head_dim = kwargs.get("head_dim", self.hidden_size // self.num_attention_heads)
+
+        # 前馈网络使用的激活函数名称，对应 transformers.activations.ACT2FN 中的实现。
         self.hidden_act = kwargs.get("hidden_act", 'silu')
+        # 普通前馈网络的中间层维度；默认将 hidden_size * π 向上取整到 64 的倍数。
         self.intermediate_size = kwargs.get("intermediate_size", math.ceil(hidden_size * math.pi / 64) * 64)
+
+        # 预计算 RoPE 旋转位置编码时支持的最大位置数。
         self.max_position_embeddings = kwargs.get("max_position_embeddings", 32768)
+        # RMSNorm 中加到均方根分母上的极小值，用于避免除零并提高数值稳定性。
         self.rms_norm_eps = kwargs.get("rms_norm_eps", 1e-6)
+        # RoPE 的旋转频率基数（theta），控制不同维度位置编码的旋转频率。
         self.rope_theta = kwargs.get("rope_theta", 1e6)
+        # 是否共享输入词嵌入与输出 lm_head 的权重，以减少参数量。
         self.tie_word_embeddings = kwargs.get("tie_word_embeddings", True)
+
+        # 是否启用面向长上下文推理的 YaRN RoPE 缩放；开启后生成下方的缩放配置。
         self.inference_rope_scaling = kwargs.get("inference_rope_scaling", False)
         self.rope_scaling = {
+            # YaRN 中划分不同频率维度插值区间的快、慢边界参数。
             "beta_fast": 32,
             "beta_slow": 1,
+            # 位置索引的缩放倍数，用于将原始位置编码扩展到更长的上下文。
             "factor": 16,
+            # 模型原始训练阶段使用的最大上下文长度，是 YaRN 缩放的基准长度。
             "original_max_position_embeddings": 2048,
+            # 旋转位置编码的注意力缩放系数，会同时作用于预计算的 cos 和 sin。
             "attention_factor": 1.0,
+            # 位置编码缩放算法的类型标识，这里使用 YaRN。
             "type": "yarn"
         } if self.inference_rope_scaling else None
-        ### MoE specific configs (ignored if use_moe = False)
+
+        # 以下为 MoE 专用配置；use_moe=False 时不会参与前馈网络计算。
+        # 每个 MoE 层包含的专家总数，每个专家都是一个独立的前馈网络。
         self.num_experts = kwargs.get("num_experts", 4)
+        # 每个 token 路由到的专家数量（Top-k），这些专家的输出按路由权重加权求和。
         self.num_experts_per_tok = kwargs.get("num_experts_per_tok", 1)
+        # 每个专家前馈网络的中间层维度，默认与普通前馈网络的中间层维度相同。
         self.moe_intermediate_size = kwargs.get("moe_intermediate_size", self.intermediate_size)
+        # 是否归一化 Top-k 路由权重；k=1 时使用直通估计，在前向权重为 1 的同时保留路由梯度。
         self.norm_topk_prob = kwargs.get("norm_topk_prob", True)
+        # 路由器辅助损失的系数，用于鼓励 token 在专家之间均衡分配；设为 0 可关闭该损失。
         self.router_aux_loss_coef = kwargs.get("router_aux_loss_coef", 5e-4)
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
